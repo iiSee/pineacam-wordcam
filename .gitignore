@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.secrets/
+.env
+*_key
+*.wav
+*.log

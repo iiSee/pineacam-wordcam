@@ -1,0 +1,12 @@
+id: wordcam
+name: WordCam
+name[zh]: 拍照学单词
+version: 1.0.0
+icon: icon.png
+author: 洗洗睡吧
+desc: Shoot the largest object, learn its English word out loud
+desc[zh]: 拍照识别画面中最大的物体，跟着读出英文名
+files:
+  - app.yaml
+  - main.py
+  - icon.png
