@@ -39,10 +39,14 @@ CAM_W, CAM_H = 640, 480
 TAP_SLEEP_S = 0.01                  # 触摸轮询间隔（结果/错误页空闲只轮询触摸，不重绘）
 FOCUS_EVERY_S = 0.18               # 清晰度计算频率
 WARMUP_S = 1.3                     # 摄像头初始化后等自动曝光稳定（之前读到的是彩噪，同预装 AE_SETTLE_S=1.2）
-AUTO_ARM_S = 0.6                   # 曝光稳定后再等 0.6s 才允许自动拍照（留时间摆好物体）
-AUTO_HOLD_S = 0.7                  # 清晰度达标并保持 0.7s 后自动拍照
+AUTO_ARM_S = 0.6                   # 曝光稳定后再等 0.6s 才允许自动拍照（留时间摆好物体，并采基线）
+AUTO_HOLD_S = 0.9                   # 清晰度达标并保持 0.9s 后自动拍照
 AUTO_MIN_SCORE = 18.0              # 清晰度绝对下限（Laplacian 方差）：失焦/画面太平时低于它不自动拍
-AUTO_RATIO = 0.90                  # 当前清晰度需达到近期峰值（0.995 衰减）的 90%
+AUTO_RATIO = 0.85                  # 当前清晰度需达到近期峰值（0.995 衰减）的 85%
+AUTO_BASE_FACTOR = 1.6              # 还需达到「开拍基线」的 1.6 倍（基线=曝光稳定后前 0.6s 的中位数）
+AUTO_GOOD_SCORE = 60.0              # 或绝对够清晰（低纹理场景 / 一开始就对好焦时直通）
+AUTO_RISE_SPAN_S = 0.5              # 0.5s 内清晰度还在猛涨（>1.3 倍）= 还在拧镜头，不许拍
+AUTO_RISE_MAX = 1.3
 
 PROMPT = (
     "找出这张照片里「占据画面面积最大」的那个实物物体（不要选墙、地板、桌面、天空等背景）。\n"
@@ -320,9 +324,10 @@ def log(msg):
         pass
 
 
-def hit(rect, x, y):
+def hit(rect, x, y, pad_x=0, pad_y=0):
+    """按钮命中判定；pad 是宽容边（小屏上手指常落在按钮边缘外 5-20px，实测有 y=478 而按钮底 462 的点击）。"""
     rx, ry, rw, rh = rect
-    return rx <= x <= rx + rw and ry <= y <= ry + rh
+    return rx - pad_x <= x <= rx + rw + pad_x and ry - pad_y <= y <= ry + rh + pad_y
 
 
 def draw_button(canvas, rect, label, bg, fg, scale=1.6):
@@ -485,10 +490,12 @@ class FocusMeter:
         self.score = 0.0
         self.has_sample = False
         self.ok = True
+        self.history = []          # [(t, score)] 最近 2s 采样，用于判断是否还在拧镜头
 
     def update(self, frame, now):
+        """到采样间隔才计算；返回本次是否产生了新采样。"""
         if now - self.last < FOCUS_EVERY_S:
-            return
+            return False
         self.last = now
         try:
             arr = image.image2cv(frame, ensure_bgr=False, copy=False)
@@ -499,8 +506,13 @@ class FocusMeter:
             self.has_sample = True
             self.best = max(score, self.best * 0.995)
             self.ratio = min(1.0, score / self.best) if self.best > 0 else 0.0
+            self.history.append((now, score))
+            while self.history and now - self.history[0][0] > 2.0:
+                self.history.pop(0)
+            return True
         except Exception:
             self.ok = False
+            return False
 
 
 class TouchWatcher(threading.Thread):
@@ -567,6 +579,7 @@ class WordCam:
         self._error_key = None        # 错误页脏检查
         self._processing_drawn = False
         self.hold_since = None        # 清晰度达标开始保持的时刻（自动拍照）
+        self.base_scores = []         # 曝光稳定后前 0.6s 的清晰度样本（失焦基线）
         self._last_focus_log = 0.0
         self._action = None           # 触摸线程置的待办：shoot | retake（UI 循环消费）
         self._last_tap_at = 0.0
@@ -584,6 +597,7 @@ class WordCam:
             pass
         self.focus = FocusMeter()
         self.hold_since = None
+        self.base_scores = []
         self.ready_at = time.monotonic() + WARMUP_S
 
     def close_camera(self):
@@ -686,6 +700,28 @@ class WordCam:
         with self.lock:
             return self.playing
 
+    def _base_score(self):
+        """失焦基线：曝光稳定后前 0.6s 采样的中位数（刚打开/刚重拍时用户还没对焦的那团模糊）。"""
+        if not self.base_scores:
+            return 0.0
+        vals = sorted(self.base_scores[-4:])
+        return vals[len(vals) // 2]
+
+    def _focus_stable(self, t):
+        """最近 0.5s 内清晰度没有猛涨（>1.3x）：拧镜头的过程中不触发，停手后才算对好焦。"""
+        hist = self.focus.history
+        if len(hist) < 2:
+            return False
+        past = None
+        for ts, sc in hist:
+            if ts <= t - AUTO_RISE_SPAN_S:
+                past = sc
+        if past is None:
+            past = hist[0][1]
+        if past <= 0:
+            return False
+        return self.focus.score <= past * AUTO_RISE_MAX
+
     # ---- 页面绘制
     def _shoot(self, img, reason):
         jpeg = img.to_jpeg(90).to_bytes()      # 先编码，再关摄像头（文档：不先 close 会触发 AX_POOL 错误）
@@ -707,27 +743,38 @@ class WordCam:
             return
         action = self._action
         self._action = None
-        self.focus.update(img, t)
-        p2 = time.monotonic()
         warming = t < self.ready_at
+        sampled = False
+        if not warming:                    # 预热期是彩噪（score 上万），绝不进对焦统计
+            sampled = self.focus.update(img, t)
+        p2 = time.monotonic()
         w = self.w
 
-        # ---- 自动拍照判定：清晰（绝对分 + 相对近期峰值）且稳定 AUTO_HOLD_S ----
+        # ---- 自动拍照判定 ----
+        # 条件：画面清晰（≥近期峰值×0.85，且 ≥max(18, 基线×1.6) 或 绝对≥60）
+        #      + 0.5s 内没有还在猛涨（还在拧镜头就不拍）
+        #      + 以上连续保持 0.9s。
         auto = False
         holding = False
-        if not warming and self.focus.has_sample:
-            sharp = self.focus.ratio >= AUTO_RATIO and self.focus.score >= AUTO_MIN_SCORE
-            if sharp and t >= self.ready_at + AUTO_ARM_S:
-                if self.hold_since is None:
-                    self.hold_since = t
-                holding = True
-                auto = (t - self.hold_since) >= AUTO_HOLD_S
+        base = self._base_score()
+        thr = max(AUTO_MIN_SCORE, base * AUTO_BASE_FACTOR)
+        if not warming and sampled and self.focus.has_sample:
+            if t < self.ready_at + AUTO_ARM_S:
+                self.base_scores.append(self.focus.score)   # 曝光刚稳定：记基线（失焦/摆物体状态）
             else:
-                self.hold_since = None
+                sharp = (self.focus.ratio >= AUTO_RATIO and
+                         (self.focus.score >= thr or self.focus.score >= AUTO_GOOD_SCORE))
+                if sharp and self._focus_stable(t):
+                    if self.hold_since is None:
+                        self.hold_since = t
+                    holding = True
+                    auto = (t - self.hold_since) >= AUTO_HOLD_S
+                else:
+                    self.hold_since = None
         if t - self._last_focus_log >= 1.0:        # 每秒一条清晰度日志，方便调阈值
             self._last_focus_log = t
             log(f"focus score={self.focus.score:.1f} ratio={self.focus.ratio:.2f} best={self.focus.best:.1f}"
-                + (" holding" if holding else ""))
+                f" base={base:.1f} thr={thr:.0f}" + (" holding" if holding else ""))
 
         # 顶部条
         img.draw_rect(0, 0, w, 54, PANEL, thickness=-1)
@@ -829,15 +876,15 @@ class WordCam:
         state = self.state
         log(f"tap ({x},{y}) state={state}")
         if state == "result":
-            if self.audio and hit(BTN_REPLAY, x, y):
+            if self.audio and hit(BTN_REPLAY, x, y, pad_x=10, pad_y=18):
                 self.play_async()                     # 不等 UI 循环，立刻打断重播
-            elif hit(BTN_RETAKE, x, y):
+            elif hit(BTN_RETAKE, x, y, pad_x=10, pad_y=18):
                 self._action = "retake"
         elif state == "error":
-            if hit(BTN_RETRY, x, y):
+            if hit(BTN_RETRY, x, y, pad_x=12, pad_y=14):
                 self._action = "retake"
         elif state == "preview":
-            if self.cam is not None and hit(BTN_SHOOT, x, y) and time.monotonic() >= self.ready_at:
+            if self.cam is not None and hit(BTN_SHOOT, x, y, pad_x=14, pad_y=12) and time.monotonic() >= self.ready_at:
                 self._action = "shoot"
 
     # ---- 主循环
