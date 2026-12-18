@@ -23,6 +23,7 @@ import urllib.request
 from pathlib import Path
 
 import cv2
+import numpy as np
 from maix import app, camera, display, image, touchscreen
 
 # ---------------------------------------------------------------- 配置
@@ -44,10 +45,15 @@ AUTO_MIN_SCORE = 18.0              # 清晰度绝对下限（Laplacian 方差）
 AUTO_RATIO = 0.90                  # 当前清晰度需达到近期峰值（0.995 衰减）的 90%
 
 PROMPT = (
-    "找出这张照片里「占据画面面积最大」的那个实物物体（不要选墙、地板、桌面、天空等背景），"
-    "给出它最简单的英文名词（单数）、中文意思，以及一句简单易懂的英文例句（小学水平，不超过 8 个词，句中要包含这个单词）。\n"
-    '只输出 JSON，不要任何其他文字，每个值都要用英文双引号包住：{"en": "英文单词", "zh": "中文意思", "sentence": "This is a ..."}\n'
-    '如果画面里没有可识别的实物，输出 {"en": "", "zh": "", "sentence": ""}。'
+    "找出这张照片里「占据画面面积最大」的那个实物物体（不要选墙、地板、桌面、天空等背景）。\n"
+    "给出：\n"
+    "1. en: 它最简单的英文名词（单数，小学水平）\n"
+    "2. zh: 中文意思\n"
+    "3. sentence: 一句简单易懂的英文例句（小学水平，不超过 8 个词，句中要包含这个单词）\n"
+    "4. bbox: 这个物体在图里的矩形位置 [x1, y1, x2, y2]，坐标归一化到 0-1000 的整数（左上角、右下角）\n"
+    '只输出 JSON，不要任何其他文字，每个字符串值都要用英文双引号包住：'
+    '{"en": "英文单词", "zh": "中文意思", "sentence": "This is a ...", "bbox": [x1, y1, x2, y2]}\n'
+    '如果画面里没有可识别的实物，输出 {"en": "", "zh": "", "sentence": "", "bbox": []}。'
 )
 
 # ---------------------------------------------------------------- 颜色
@@ -145,8 +151,28 @@ def _clean(value):
     return "" if s.lower() in ("null", "none", "n/a", "na", "-", "无", "未知") else s
 
 
+def _parse_bbox(text):
+    """从模型回答里抓 bbox=[x1,y1,x2,y2]（0-1000 归一化）。拿不到返回 None。"""
+    m = re.search(r'"(?:bbox|box|rect)"\s*:\s*\[([^\]]*)\]', text)
+    if m:
+        nums = re.findall(r"-?\d+(?:\.\d+)?", m.group(1))
+        if len(nums) >= 4:
+            try:
+                return tuple(float(n) for n in nums[:4])
+            except ValueError:
+                return None
+    # 没字段名时找第一个 [a, b, c, d]
+    m = re.search(r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]", text)
+    if m:
+        try:
+            return tuple(float(g) for g in m.groups())
+        except ValueError:
+            return None
+    return None
+
+
 def parse_object(text):
-    """从模型回答里抠出 {en, zh, sentence}。
+    """从模型回答里抠出 {en, zh, sentence, bbox}。
 
     实测 1B 模型经常输出「JSON 形状但 sentence 值不带引号」（{"en":"bag","zh":"包","sentence": This bag is big}），
     json.loads 会失败，所以先按字段用正则各抓各的，最后才回退到严格 JSON / 裸词。
@@ -188,7 +214,7 @@ def parse_object(text):
     zh = quoted("zh", "meaning", "chinese")
     sentence_text = sentence()
     if en:
-        return en, zh, sentence_text
+        return en, zh, sentence_text, _parse_bbox(text)
     # 再试一次严格 JSON（嵌套/转义更规范的情况）
     start, end = text.find("{"), text.rfind("}")
     if 0 <= start < end:
@@ -199,19 +225,19 @@ def parse_object(text):
                 zh = _clean(obj.get("zh") or obj.get("meaning") or obj.get("chinese") or "")
                 sentence_text = _clean(obj.get("sentence") or obj.get("example") or obj.get("example_sentence") or "")
                 if en:
-                    return en, zh, sentence_text
+                    return en, zh, sentence_text, _parse_bbox(text)
         except Exception:
             pass
     en = loose("en", "word", "english")
     if en:
-        return en, zh or loose("zh", "meaning", "chinese"), sentence_text
+        return en, zh or loose("zh", "meaning", "chinese"), sentence_text, _parse_bbox(text)
     # 兜底：拿第一行里的第一个英文词（跳过 en/zh/json 之类的字段名）
-    skip = {"en", "zh", "sentence", "json", "word", "english", "chinese", "example"}
+    skip = {"en", "zh", "sentence", "json", "word", "english", "chinese", "example", "bbox"}
     for m in re.finditer(r"[A-Za-z][A-Za-z\-']{1,30}", text):
         w = m.group(0).strip()
         if w.lower() not in skip:
-            return w, "", ""
-    return "", "", ""
+            return w, "", "", None
+    return "", "", "", None
 
 
 def speak_text(en, sentence):
@@ -236,10 +262,10 @@ def recognize(jpeg):
     with post_api("/v1/chat/completions", payload) as resp:
         data = json.loads(resp.read())
     content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-    en, zh, sentence = parse_object(content)
+    en, zh, sentence, bbox = parse_object(content)
     if en:
         en = en[:1].upper() + en[1:]
-    return en, zh, sentence
+    return en, zh, sentence, bbox
 
 
 def synthesize(text):
@@ -332,6 +358,123 @@ def wrap_lines(text, max_w, scale=1.15, max_lines=4):
     return lines
 
 
+def bbox_px(bbox, w=CAM_W, h=CAM_H):
+    """归一化 0-1000 的 bbox -> 像素 (x1,y1,x2,y2)；无效/太小返回 None。"""
+    if not bbox or len(bbox) != 4:
+        return None
+    try:
+        x1, y1, x2, y2 = [float(v) for v in bbox]
+    except Exception:
+        return None
+    x1, x2 = sorted((x1, x2))
+    y1, y2 = sorted((y1, y2))
+    x1, x2 = max(0.0, min(1000.0, x1)), max(0.0, min(1000.0, x2))
+    y1, y2 = max(0.0, min(1000.0, y1)), max(0.0, min(1000.0, y2))
+    px = (int(x1 * w / 1000), int(y1 * h / 1000), int(x2 * w / 1000), int(y2 * h / 1000))
+    if px[2] - px[0] < 24 or px[3] - px[1] < 24:
+        return None
+    return px
+
+
+HERO_H = 268   # 结果页上半屏照片横幅高度（268..480 是纯深色文字面板）
+
+
+def _hero_image(rgb, box, w, hero_h):
+    """从照片裁出聚焦物体的横幅并缩放：bbox 内保持原亮度，框外压暗（突出物体）。
+    返回 (float RGB 数组 [hero_h, w, 3], 映射后的 bbox 像素 (x1,y1,x2,y2) 或 None)。"""
+    H, W = rgb.shape[:2]
+    aspect = w / float(hero_h)
+    if box:
+        cx = (box[0] + box[2]) / 2.0
+        cy = (box[1] + box[3]) / 2.0
+        bw = max(1.0, box[2] - box[0]) * 1.7      # 物体四周留 70% 上下文
+        bh = max(1.0, box[3] - box[1]) * 1.7
+        crop_w = max(bw, bh * aspect, 300.0)
+        crop_h = crop_w / aspect
+        if crop_w > W:
+            crop_w, crop_h = W, W / aspect
+        if crop_h > H:
+            crop_h, crop_w = H, H * aspect
+    else:
+        cx, cy = W / 2.0, H / 2.0
+        crop_w, crop_h = W, W / aspect
+        if crop_h > H:
+            crop_h, crop_w = H, H * aspect
+    x0 = max(0.0, min(W - crop_w, cx - crop_w / 2.0))
+    y0 = max(0.0, min(H - crop_h, cy - crop_h / 2.0))
+    x0i, y0i = int(round(x0)), int(round(y0))
+    x1i = min(W, int(round(x0 + crop_w)))
+    y1i = min(H, int(round(y0 + crop_h)))
+    crop = rgb[y0i:y1i, x0i:x1i]
+    hero = cv2.resize(crop, (w, hero_h), interpolation=cv2.INTER_LINEAR)
+    out = hero * 0.42                                # 框外压暗 58%
+    hbox = None
+    if box:
+        sx = w / float(max(1, x1i - x0i))
+        sy = hero_h / float(max(1, y1i - y0i))
+        hx1 = int(max(0, min(w, (box[0] - x0i) * sx)))
+        hx2 = int(max(0, min(w, (box[2] - x0i) * sx)))
+        hy1 = int(max(0, min(hero_h, (box[1] - y0i) * sy)))
+        hy2 = int(max(0, min(hero_h, (box[3] - y0i) * sy)))
+        if hx2 - hx1 >= 8 and hy2 - hy1 >= 8:
+            out[hy1:hy2, hx1:hx2] = hero[hy1:hy2, hx1:hx2]   # 框内保持原亮度
+            hbox = (hx1, hy1, hx2, hy2)
+    return out, hbox
+
+
+def build_result_page(jpeg, en, zh, sentence, bbox=None, playing=False, has_audio=True,
+                      w=CAM_W, h=CAM_H):
+    """结果页：上半屏是裁到物体的照片（物体原亮度+亮框，其余压暗）；
+    下半屏纯深色面板上的高对比文字（白 / 亮薄荷绿）——文字颜色与照片内容无关，保证可读。"""
+    canvas = None
+    hbox = None
+    if jpeg:
+        try:
+            bgr = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if bgr is not None:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
+                if rgb.shape[0] != h or rgb.shape[1] != w:
+                    rgb = cv2.resize(rgb, (w, h))
+                hero, hbox = _hero_image(rgb, bbox_px(bbox, w, h), w, HERO_H)
+                arr = np.empty((h, w, 3), np.float32)
+                arr[:, :] = (15, 18, 26)
+                arr[:HERO_H] = hero
+                canvas = image.cv2image(cv2.cvtColor(np.clip(arr, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR),
+                                        bgr=True, copy=True)
+        except Exception:
+            canvas = None
+    if canvas is None:
+        canvas = image.Image(w, h, bg=BG)
+
+    # 高亮框：深色外沿 + 亮薄荷绿粗线（压在任何照片上都看得清）
+    if hbox:
+        x1, y1, x2, y2 = hbox
+        canvas.draw_rect(x1 - 3, y1 - 3, x2 - x1 + 6, y2 - y1 + 6, image.Color.from_rgb(8, 12, 18), thickness=5)
+        canvas.draw_rect(x1, y1, x2 - x1, y2 - y1, ACCENT, thickness=4)
+
+    # ---- 文字（全部在下半屏纯深色面板上）
+    draw_center(canvas, 270, "画面里最大的物体是", DIM, 0.8)
+    scale = 1.9
+    while scale > 1.2 and image.string_size(en, scale=scale)[0] > 590:
+        scale -= 0.1
+    y = 290
+    y += draw_center(canvas, y, en, ACCENT, scale) + 2
+    if zh:
+        y += draw_center(canvas, y, zh, WHITE, 1.05) + 1
+    if sentence:
+        for line in wrap_lines(sentence, 590, 0.9, 1):   # 单行，放不下截断加省略号
+            y += draw_center(canvas, y, line, WHITE, 0.9)
+    # 按钮
+    if not has_audio:
+        draw_button(canvas, BTN_REPLAY, "合成中…", BTN_DIM, DIM, 1.4)
+    elif playing:
+        draw_button(canvas, BTN_REPLAY, "正在朗读…", ACCENT, ACCENT_TXT, 1.4)
+    else:
+        draw_button(canvas, BTN_REPLAY, "再听一遍", ACCENT, ACCENT_TXT, 1.4)
+    draw_button(canvas, BTN_RETAKE, "再拍一张", PANEL, WHITE, 1.4)
+    return canvas
+
+
 class FocusMeter:
     """实时清晰度：中央区域灰度 Laplacian 方差 / 近期最好值 -> 0..1（同预装扫码页算法）。"""
 
@@ -412,7 +555,8 @@ class WordCam:
         self.ready_at = 0.0           # 到这个时刻之前画面可能还是彩噪，忽略拍照
         self.state = "preview"        # preview | processing | result | error
         self.status = ""              # 副标题/进度文案
-        self.result = None            # (en, zh, sentence)
+        self.result = None            # (en, zh, sentence, bbox)
+        self.photo = None             # 最近一次拍照的 JPEG 字节（结果页背景 + 高亮框）
         self.audio = None             # (pcm, rate)
         self.error = ""
         self.playing = False
@@ -457,11 +601,11 @@ class WordCam:
     def _pipeline(self, jpeg):
         try:
             t0 = time.time()
-            en, zh, sentence = recognize(jpeg)
-            log(f"recognize -> {en!r} / {zh!r} / {sentence!r} in {time.time() - t0:.2f}s")
+            en, zh, sentence, bbox = recognize(jpeg)
+            log(f"recognize -> {en!r} / {zh!r} / {sentence!r} / bbox={bbox} in {time.time() - t0:.2f}s")
             if not en:
                 raise LookupError("没在画面里认出一个明确的物体，靠近一点再拍一次")
-            self.result = (en, zh, sentence)
+            self.result = (en, zh, sentence, bbox)
             self._result_key = None
             self.status = "正在合成读音…"
             self.state = "result"
@@ -546,6 +690,7 @@ class WordCam:
     def _shoot(self, img, reason):
         jpeg = img.to_jpeg(90).to_bytes()      # 先编码，再关摄像头（文档：不先 close 会触发 AX_POOL 错误）
         log(f"capture({reason}) jpeg={len(jpeg)} bytes")
+        self.photo = jpeg
         self.close_camera()
         self.stop_playback()
         self.result, self.audio, self.error = None, None, ""
@@ -637,48 +782,26 @@ class WordCam:
         draw_center(canvas, 240, "MiniCPM-V 正在看图", DIM, 1.1)
         self.disp.show(canvas)
 
-    def _draw_result(self, en, zh, sentence):
-        canvas = image.Image(self.w, self.h, bg=BG)
-        draw_center(canvas, 14, "画面里最大的物体是", DIM, 1.0)
-        # 单词：按宽度缩字号
-        scale = 3.2
-        while scale > 1.8 and image.string_size(en, scale=scale)[0] > 580:
-            scale -= 0.2
-        y = 44
-        y += draw_center(canvas, y, en, ACCENT, scale) + 4
-        if zh:
-            y += draw_center(canvas, y, zh, WHITE, 1.7) + 12
-        if sentence:
-            for line in wrap_lines(sentence, 540, 1.25, 2):
-                y += draw_center(canvas, y + 2, line, WHITE, 1.25) + 4
-        # 状态行
-        if self.status:
-            draw_center(canvas, 356, self.status, DIM, 1.0)
-        elif self.is_playing():
-            draw_center(canvas, 356, "正在朗读…", ACCENT, 1.0)
-        # 按钮
-        if self.audio:
-            draw_button(canvas, BTN_REPLAY, "再听一遍", ACCENT, ACCENT_TXT, 1.5)
-        else:
-            draw_button(canvas, BTN_REPLAY, "合成中…", BTN_DIM, DIM, 1.5)
-        draw_button(canvas, BTN_RETAKE, "再拍一张", PANEL, WHITE, 1.5)
+    def _draw_result(self, en, zh, sentence, bbox):
+        canvas = build_result_page(self.photo, en, zh, sentence, bbox,
+                                   playing=self.is_playing(), has_audio=bool(self.audio))
         self.disp.show(canvas)
 
     def frame_result(self):
         if self._action == "retake":
             self._action = None
             self.stop_playback()
-            self.result, self.audio, self.error = None, None, ""
+            self.result, self.audio, self.error, self.photo = None, None, "", None
             self._result_key = None
             self.state = "preview"
             self.open_camera()
             return
-        en, zh, sentence = self.result
+        en, zh, sentence, bbox = self.result
         # 只在内容变化时重绘（空闲时零重绘，触摸响应不再被整屏渲染拖慢）
         key = (self.status, self.is_playing(), bool(self.audio))
         if key != self._result_key:
             self._result_key = key
-            self._draw_result(en, zh, sentence)
+            self._draw_result(en, zh, sentence, bbox)
 
     def frame_error(self):
         if self._action == "retake":
